@@ -65,6 +65,8 @@ DEFAULT_MODELS = {
     "gemini": "gemini-2.5-flash",
 }
 
+DEFAULT_PROMPT_REFRESH_INTERVAL: int = 10
+
 # Global module configuration state
 _file_config: dict = {}
 AI_CLIENT_TYPE: str = "openai"
@@ -72,6 +74,7 @@ AI_MODEL: str = "gpt-4o-mini"
 API_KEY: Optional[str] = None
 API_BASE: Optional[str] = None
 USE_HISTORY: bool = False
+PROMPT_REFRESH_INTERVAL: int = DEFAULT_PROMPT_REFRESH_INTERVAL
 _model = None
 _openai_client = None
 _default_session = None
@@ -82,12 +85,16 @@ class AIChatSession:
 
     def __init__(self, system_prompt: Optional[str] = None):
         self.history: list[dict[str, str]] = []
+        self.prompt_template: Optional[str] = system_prompt
+        self.turn_count: int = 0
         if system_prompt is not None:
             self.history.append({"role": "system", "content": system_prompt})
 
     def reset(self) -> None:
         """Clear all recorded conversation history."""
         self.history.clear()
+        self.prompt_template = None
+        self.turn_count = 0
 
 
 def get_ai_session() -> AIChatSession:
@@ -110,9 +117,14 @@ def get_use_history() -> bool:
     return USE_HISTORY
 
 
+def get_prompt_refresh_interval() -> int:
+    """Return the turn interval for re-sending the prompt template in history mode."""
+    return PROMPT_REFRESH_INTERVAL
+
+
 def reload_config(config_path: Optional[str] = None) -> dict:
     """Reload configuration exclusively from config.json."""
-    global _file_config, AI_CLIENT_TYPE, AI_MODEL, API_KEY, API_BASE, USE_HISTORY, _model, _openai_client, _default_session
+    global _file_config, AI_CLIENT_TYPE, AI_MODEL, API_KEY, API_BASE, USE_HISTORY, PROMPT_REFRESH_INTERVAL, _model, _openai_client, _default_session
 
     _file_config = _load_config_file(config_path)
     ai_cfg = _file_config.get("ai") if isinstance(_file_config.get("ai"), dict) else {}
@@ -160,6 +172,20 @@ def reload_config(config_path: Optional[str] = None) -> dict:
     raw_use_history = ai_cfg.get("use_history")
     USE_HISTORY = bool(raw_use_history) if raw_use_history is not None else False
 
+    # 5. Resolve prompt refresh interval (in turns) when using history
+    raw_refresh_interval = ai_cfg.get("prompt_refresh_interval")
+    try:
+        parsed_interval = (
+            int(raw_refresh_interval)
+            if raw_refresh_interval is not None
+            else DEFAULT_PROMPT_REFRESH_INTERVAL
+        )
+        PROMPT_REFRESH_INTERVAL = (
+            parsed_interval if parsed_interval >= 0 else DEFAULT_PROMPT_REFRESH_INTERVAL
+        )
+    except (ValueError, TypeError):
+        PROMPT_REFRESH_INTERVAL = DEFAULT_PROMPT_REFRESH_INTERVAL
+
     # Reset cached client/model instances and session so they reinitialize on next call
     _model = None
     _openai_client = None
@@ -171,6 +197,7 @@ def reload_config(config_path: Optional[str] = None) -> dict:
         "api_base": API_BASE,
         "api_key": API_KEY,
         "use_history": USE_HISTORY,
+        "prompt_refresh_interval": PROMPT_REFRESH_INTERVAL,
     }
 
 
@@ -191,6 +218,7 @@ def get_ai_config() -> dict:
         "api_base": API_BASE,
         "api_key_masked": masked_key,
         "use_history": USE_HISTORY,
+        "prompt_refresh_interval": PROMPT_REFRESH_INTERVAL,
     }
 
 
@@ -308,13 +336,15 @@ def generate_ai_response_with_history(
     model: Optional[str] = None,
     session: Optional[AIChatSession] = None,
     system_prompt: Optional[str] = None,
+    prompt_refresh_interval: Optional[int] = None,
 ) -> str:
     """
     Generate a text response while maintaining multi-turn conversation history in a session.
     - First turn (empty session history): passes the prompt template (with {flight_data} replaced)
       as the system message (role='system').
     - Subsequent turns: reuses the existing session history and appends only the updated flight state
-      as a user message (role='user'), without resending the prompt template.
+      as a user message (role='user'), except every `prompt_refresh_interval` turns where the full
+      prompt template together with the current flight data is sent as the user message.
     """
     g = _get_genai()
     is_gemini_mocked = hasattr(g.GenerativeModel.generate_content, "mock_calls")
@@ -327,6 +357,16 @@ def generate_ai_response_with_history(
     target_model = model or AI_MODEL
     active_session = session if session is not None else get_ai_session()
 
+    if system_prompt is not None and "{flight_data}" in system_prompt:
+        active_session.prompt_template = system_prompt
+
+    completed_turns = sum(1 for m in active_session.history if m.get("role") == "assistant")
+    refresh_interval = (
+        prompt_refresh_interval
+        if prompt_refresh_interval is not None
+        else PROMPT_REFRESH_INTERVAL
+    )
+
     if not active_session.history:
         if system_prompt is not None:
             sys_content = (
@@ -338,7 +378,29 @@ def generate_ai_response_with_history(
             sys_content = prompt
         turn_messages = [{"role": "system", "content": sys_content}]
     else:
-        turn_messages = [{"role": "user", "content": prompt}]
+        should_refresh = (
+            refresh_interval > 0
+            and completed_turns > 0
+            and (completed_turns % refresh_interval == 0)
+        )
+        if should_refresh:
+            if system_prompt is not None:
+                user_content = (
+                    system_prompt.replace("{flight_data}", prompt)
+                    if "{flight_data}" in system_prompt
+                    else system_prompt
+                )
+            elif active_session.prompt_template is not None:
+                user_content = (
+                    active_session.prompt_template.replace("{flight_data}", prompt)
+                    if "{flight_data}" in active_session.prompt_template
+                    else f"{active_session.prompt_template}\n{prompt}"
+                )
+            else:
+                user_content = prompt
+            turn_messages = [{"role": "user", "content": user_content}]
+        else:
+            turn_messages = [{"role": "user", "content": prompt}]
 
     messages = list(active_session.history) + turn_messages
 
@@ -371,6 +433,7 @@ def generate_ai_response_with_history(
 
     active_session.history.extend(turn_messages)
     active_session.history.append({"role": "assistant", "content": reply_text})
+    active_session.turn_count = completed_turns + 1
     return reply_text
 
 
@@ -423,6 +486,7 @@ async def generate_ai_response_with_history_async(
     model: Optional[str] = None,
     session: Optional[AIChatSession] = None,
     system_prompt: Optional[str] = None,
+    prompt_refresh_interval: Optional[int] = None,
 ) -> str:
     """Asynchronously generate a text response with conversation history without blocking the event loop."""
     return await asyncio.to_thread(
@@ -432,6 +496,7 @@ async def generate_ai_response_with_history_async(
         model,
         session,
         system_prompt,
+        prompt_refresh_interval,
     )
 
 

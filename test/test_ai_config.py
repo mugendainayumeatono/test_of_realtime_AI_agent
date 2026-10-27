@@ -185,6 +185,7 @@ class TestAiConfigPrecedence(unittest.TestCase):
             self.assertEqual(cfg["api_base"], "https://api.openai.com/v1")
             self.assertEqual(cfg["model"], "gpt-4o-mini")
             self.assertFalse(cfg["use_history"])
+            self.assertEqual(cfg["prompt_refresh_interval"], 10)
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
@@ -226,13 +227,14 @@ class TestAiConfigPrecedence(unittest.TestCase):
             self.assertEqual(cfg["api_base"], "https://api.openai.com/v1")
             self.assertEqual(cfg["model"], "gpt-4o-mini")
             self.assertFalse(cfg["use_history"])
+            self.assertEqual(cfg["prompt_refresh_interval"], 10)
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
     def test_use_history_config_option(self):
-        """Test use_history configuration option in config.json."""
-        for expected in (True, False):
+        """Test use_history and prompt_refresh_interval configuration options in config.json."""
+        for expected, interval in ((True, 5), (False, 15)):
             test_data = {
                 "ai": {
                     "client_type": "openai",
@@ -240,6 +242,7 @@ class TestAiConfigPrecedence(unittest.TestCase):
                     "api_base": "http://127.0.0.1:8317/v1",
                     "api_key": "sk-test-key",
                     "use_history": expected,
+                    "prompt_refresh_interval": interval,
                 }
             }
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
@@ -251,6 +254,9 @@ class TestAiConfigPrecedence(unittest.TestCase):
                 self.assertEqual(cfg["use_history"], expected)
                 self.assertEqual(ai_client.get_use_history(), expected)
                 self.assertEqual(ai_client.get_ai_config()["use_history"], expected)
+                self.assertEqual(cfg["prompt_refresh_interval"], interval)
+                self.assertEqual(ai_client.get_prompt_refresh_interval(), interval)
+                self.assertEqual(ai_client.get_ai_config()["prompt_refresh_interval"], interval)
             finally:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
@@ -315,6 +321,71 @@ class TestAiConfigPrecedence(unittest.TestCase):
             self.assertEqual(len(call2_messages), 3)
             self.assertEqual([m["role"] for m in call2_messages], ["system", "assistant", "user"])
             self.assertEqual(call2_messages[2]["content"], flight_state_2)
+
+    def test_generate_ai_response_with_history_prompt_refresh_interval(self):
+        """Test that every prompt_refresh_interval turns, the prompt template + flight data is resent while preserving history."""
+        from unittest.mock import MagicMock
+
+        mock_client = MagicMock()
+        responses = []
+        for i in range(4):
+            r = MagicMock()
+            r.choices = [MagicMock()]
+            r.choices[0].message.content = f'[{{"id": "Flight-1", "is_schedule": false, "msg": "turn-{i+1}"}}]'
+            responses.append(r)
+        mock_client.chat.completions.create.side_effect = responses
+
+        session = ai_client.AIChatSession()
+        template = "ATC RULES AND TEMPLATE\nCurrent Flight Data:\n{flight_data}"
+        states = [f'{{"turn": {i}}}' for i in range(1, 5)]
+
+        with patch.object(ai_client, "AI_CLIENT_TYPE", "openai"), \
+             patch.object(ai_client, "PROMPT_REFRESH_INTERVAL", 2), \
+             patch.object(ai_client, "get_ai_model", return_value=mock_client):
+            # Turn 1 (completed=0): initial system prompt with template + state 1
+            ai_client.generate_ai_response_with_history(
+                prompt=states[0],
+                response_schema=list,
+                session=session,
+                system_prompt=template,
+            )
+            # Turn 2 (completed=1): normal user turn with state 2 only
+            ai_client.generate_ai_response_with_history(
+                prompt=states[1],
+                response_schema=list,
+                session=session,
+            )
+            # Turn 3 (completed=2, 2 % 2 == 0): refresh turn! Resends template + state 3 while keeping history
+            ai_client.generate_ai_response_with_history(
+                prompt=states[2],
+                response_schema=list,
+                session=session,
+            )
+            # Turn 4 (completed=3, 3 % 2 != 0): normal user turn with state 4 only
+            ai_client.generate_ai_response_with_history(
+                prompt=states[3],
+                response_schema=list,
+                session=session,
+            )
+
+            # Check Turn 2 message: only state 2
+            call2_msgs = mock_client.chat.completions.create.call_args_list[1].kwargs["messages"]
+            self.assertEqual(call2_msgs[-1]["role"], "user")
+            self.assertEqual(call2_msgs[-1]["content"], states[1])
+            self.assertNotIn("ATC RULES AND TEMPLATE", call2_msgs[-1]["content"])
+
+            # Check Turn 3 message: preserves previous 4 messages + appends refreshed template with state 3
+            call3_msgs = mock_client.chat.completions.create.call_args_list[2].kwargs["messages"]
+            self.assertEqual(len(call3_msgs), 5)
+            self.assertEqual([m["role"] for m in call3_msgs], ["system", "assistant", "user", "assistant", "user"])
+            self.assertIn("ATC RULES AND TEMPLATE", call3_msgs[-1]["content"])
+            self.assertIn(states[2], call3_msgs[-1]["content"])
+
+            # Check Turn 4 message: only state 4
+            call4_msgs = mock_client.chat.completions.create.call_args_list[3].kwargs["messages"]
+            self.assertEqual(len(call4_msgs), 7)
+            self.assertEqual(call4_msgs[-1]["content"], states[3])
+            self.assertNotIn("ATC RULES AND TEMPLATE", call4_msgs[-1]["content"])
 
 
 if __name__ == "__main__":

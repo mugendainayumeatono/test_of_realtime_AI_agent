@@ -388,6 +388,67 @@ class TestControllerAI(unittest.IsolatedAsyncioTestCase):
         self.assertIn("aircraft", parsed_user_json)
         self.assertEqual(parsed_user_json["aircraft"][0]["altitude"], 3000)
 
+    async def test_controller_prompt_refresh_interval_with_history(self):
+        """测试：当配置 use_history=True 且设置 prompt_refresh_interval=2 时，每隔2轮对话重新将提示词模板连同当轮飞行数据一起发送给大模型，并保留历史"""
+        ctrl = controller.AgentController(use_history=True, prompt_refresh_interval=2)
+        ctrl.set_controller_state(True)
+        ctrl.get_airport = AsyncMock(return_value={"lat": 34.0, "lon": -118.0, "runway_heading": 180})
+        ctrl.get_objects = AsyncMock(side_effect=[
+            [{"id": "1", "name": "JA-101", "lat": 34.3, "lon": -118.3, "altitude": 5000, "status": "airborne"}],
+            [{"id": "1", "name": "JA-101", "lat": 34.2, "lon": -118.2, "altitude": 4000, "status": "airborne"}],
+            [{"id": "1", "name": "JA-101", "lat": 34.1, "lon": -118.1, "altitude": 3000, "status": "airborne"}],
+        ])
+        ctrl.send_radio_message = AsyncMock()
+
+        mock_client = MagicMock()
+        replies = []
+        for alt in (4000, 3000, 2000):
+            r = MagicMock()
+            r.choices = [MagicMock()]
+            r.choices[0].message.content = json.dumps([
+                {"id": "JA-101", "is_schedule": True, "msg": f"JA-101, descend {alt}"}
+            ])
+            replies.append(r)
+        mock_client.chat.completions.create.side_effect = replies
+
+        sleep_calls = 0
+        async def sleep_three_turns(_):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls >= 3:
+                raise LoopBreak("Done 3 turns")
+
+        with patch("agent_controller.controller.get_ai_model", return_value=mock_client), \
+             patch("agent_common.ai_client.AI_CLIENT_TYPE", "openai"), \
+             patch("agent_common.ai_client.get_ai_model", return_value=mock_client), \
+             patch("agent_controller.controller.test_ai_api"), \
+             patch("asyncio.sleep", side_effect=sleep_three_turns):
+            with self.assertRaises(LoopBreak):
+                await ctrl.run_loop()
+
+        self.assertEqual(mock_client.chat.completions.create.call_count, 3)
+
+        # 第1轮 (completed_turns=0): 初始系统提示词 (包含模板与 5000 高度数据)
+        turn1_msgs = mock_client.chat.completions.create.call_args_list[0].kwargs["messages"]
+        self.assertEqual([m["role"] for m in turn1_msgs], ["system"])
+        self.assertIn("5000", turn1_msgs[0]["content"])
+
+        # 第2轮 (completed_turns=1): 仅发送当前飞行数据 JSON (4000 高度)，不包含提示词模板
+        turn2_msgs = mock_client.chat.completions.create.call_args_list[1].kwargs["messages"]
+        self.assertEqual([m["role"] for m in turn2_msgs], ["system", "assistant", "user"])
+        self.assertEqual(json.loads(turn2_msgs[-1]["content"])["aircraft"][0]["altitude"], 4000)
+
+        # 第3轮 (completed_turns=2, 2 % 2 == 0): 达到间隔轮数，保留历史并重新将提示词模板连同本轮飞行数据 (3000 高度) 一起发送
+        turn3_msgs = mock_client.chat.completions.create.call_args_list[2].kwargs["messages"]
+        self.assertEqual([m["role"] for m in turn3_msgs], ["system", "assistant", "user", "assistant", "user"])
+        self.assertIn("3000", turn3_msgs[-1]["content"])
+        # 验证第3轮消息不仅仅只有纯 JSON，还包含了提示词模板中的要求文本
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(turn3_msgs[-1]["content"])
+        with open(ctrl.prompt_file, "r", encoding="utf-8") as f:
+            template_prefix = f.read().split("{flight_data}")[0].strip()[:30]
+        self.assertIn(template_prefix, turn3_msgs[-1]["content"])
+
     async def test_controller_with_history_disabled_uses_stateless_interface(self):
         """测试：当配置 use_history=False 时，管制员使用旧的无状态 generate_ai_response 接口"""
         ctrl = controller.AgentController(use_history=False)

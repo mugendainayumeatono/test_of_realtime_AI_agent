@@ -29,6 +29,7 @@ from agent_common.ai_client import (
     generate_ai_response,
     generate_ai_response_with_history,
     get_ai_model,
+    get_prompt_refresh_interval,
     get_use_history,
     test_ai_api,
 )
@@ -69,6 +70,7 @@ class AgentController:
         prompt_file: Optional[Path] = None,
         poll_interval: float = 10.0,
         use_history: Optional[bool] = None,
+        prompt_refresh_interval: Optional[int] = None,
     ):
         self.conn_flight_webview = conn_flight_webview
         self.conn_flight_simulator = conn_flight_simulator
@@ -92,6 +94,7 @@ class AgentController:
         self.prompt_file = prompt_file or PROMPT_FILE
         self.poll_interval = poll_interval
         self._use_history_override: Optional[bool] = use_history
+        self._prompt_refresh_interval_override: Optional[int] = prompt_refresh_interval
         self.ai_session: AIChatSession = AIChatSession()
         self._stop_event = asyncio.Event()
         self._loop_task: Optional[asyncio.Task] = None
@@ -112,6 +115,17 @@ class AgentController:
     @use_history.setter
     def use_history(self, value: Optional[bool]) -> None:
         self._use_history_override = None if value is None else bool(value)
+
+    @property
+    def prompt_refresh_interval(self) -> int:
+        """每隔多少轮对话重新发送提示词模板（优先实例覆写，否则读取 config.json 配置）"""
+        if self._prompt_refresh_interval_override is not None:
+            return self._prompt_refresh_interval_override
+        return get_prompt_refresh_interval()
+
+    @prompt_refresh_interval.setter
+    def prompt_refresh_interval(self, value: Optional[int]) -> None:
+        self._prompt_refresh_interval_override = None if value is None else int(value)
 
     def _setup_ipc(self) -> None:
         # 1. 飞行数据队列 (Flight Queue): 向模拟器查询物体或配置
@@ -282,7 +296,19 @@ class AgentController:
                 context_str = json.dumps(airspace_context, ensure_ascii=False, indent=2)
 
                 if self.use_history:
-                    if not self.ai_session.history:
+                    completed_turns = sum(
+                        1 for m in self.ai_session.history if m.get("role") == "assistant"
+                    )
+                    refresh_interval = self.prompt_refresh_interval
+                    need_prompt_template = (
+                        not self.ai_session.history
+                        or (
+                            refresh_interval > 0
+                            and completed_turns > 0
+                            and completed_turns % refresh_interval == 0
+                        )
+                    )
+                    if need_prompt_template:
                         try:
                             with open(self.prompt_file, "r", encoding="utf-8") as f:
                                 template = f.read()
@@ -298,6 +324,7 @@ class AgentController:
                             None,
                             self.ai_session,
                             system_prompt,
+                            refresh_interval,
                         )
                     else:
                         text = await asyncio.to_thread(
@@ -306,6 +333,8 @@ class AgentController:
                             List[ScheduleItem],
                             None,
                             self.ai_session,
+                            None,
+                            refresh_interval,
                         )
                 else:
                     try:
