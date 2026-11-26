@@ -18,7 +18,7 @@
 - 如果飞行器需要引导（例如引导切入三边/四边/五边的航向调整、下降许可、速度控制或着陆许可），将 `is_schedule` 设为 true，并在 `msg` 中生成清晰、逼真的空管无线电指令。
 - 尽量引导飞机沿一个方向飞行，避免不断改变航向，高度。如果判断飞机飞行方向无误，应当设置is_schedule` 为 false
 - `msg` 中的指令必须严格使用呼号/标识符称呼特定飞行器,指明新的航向，高度。（例如：“JA-NRT-4000, turn left heading 180, descend to 2000 feet, cleared for approach”）。
-- 遇到紧急情况，例如2架飞机有相撞风险，飞机高度严重偏高/偏低等，也可以指明上升下降率或转弯率（例如：“JA-NRT-4000, turn left heading 180, descend to 2000 feet, Rate of climb 1000,Rate of Turn 10”）。
+- 遇到紧急情况，例如2架飞机有相撞风险，飞机高度严重偏高/偏低等，也可以指明上升下降率或转弯率（例如：“JA-NRT-4000, turn left heading 180, descend to 2000 feet, Rate of descend 1000,Rate of Turn 10”）。
 
 结构化输出规范:
 请严格按以下 Schema 格式输出符合字段定义的对象 JSON 数组:
