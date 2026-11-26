@@ -2,7 +2,7 @@
   "ai": {
     "client_type": "openai",
     "model": "gemini-2.5-flash",
-    "api_base": "http://gemini-cli-proxy:8765",
+    "api_base": "http://host.containers.internal:8765/v1",
     "api_key": "your-api-key-here",
     "use_history": true,
     "prompt_refresh_interval": 10

@@ -7,7 +7,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    network_mode: host
+    ports:
+      - "8010:8000"
 
     volumes:
       - ./src:/app/src:delegated
@@ -16,8 +17,7 @@ services:
       - /etc/localtime:/etc/localtime:ro
     environment:
       - PYTHONUNBUFFERED=1
-      - PLATFORM_PORT=8010
-      - PLATFORM_URL=http://127.0.0.1:8010
+      - PLATFORM_URL=http://127.0.0.1:8000
     logging:
       driver: "k8s-file"
       options:
